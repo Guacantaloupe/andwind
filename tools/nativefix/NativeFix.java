@@ -325,6 +325,9 @@ public final class NativeFix {
         private final String ownerClass;
         /** 与 TypeRepairAdapter2 共享：当前 field 指令的 objectref 跟踪类型（String.valueOf 编码）。 */
         private final String[] ownerRefBox;
+        /** 当前方法的针对性指令补丁（由 CV 在 visitMethod 时注入）。 */
+        private String[] curPatch;
+        /** 当前方法的针对性指令补丁（由 CV 在 visitMethod 时注入）。 */
 
         TypeRepairAdapter(MethodVisitor mv, SelfTracker tracker, boolean allCast,
                           String ownerClass, String[] ownerRefBox) {
@@ -333,6 +336,10 @@ public final class NativeFix {
             this.allCast = allCast;
             this.ownerClass = ownerClass;
             this.ownerRefBox = ownerRefBox;
+        }
+
+        void setCurPatch(String[] patch) {
+            this.curPatch = patch;
         }
 
         private java.util.ArrayDeque<String> objNewBuf = new java.util.ArrayDeque<>();
@@ -412,10 +419,32 @@ public final class NativeFix {
                     System.err.println("[DBG-CC] owner=" + ownerClass + " type=" + type
                             + " assignable=" + isAssignable(ownerClass, type));
                 }
-                if (allCast && !type.equals(ownerClass)
+                boolean patched = false;
+                if (curPatch != null) {
+                    for (String p : curPatch) {
+                        if (p.startsWith("CHECKCAST:")) {
+                            String[] kv = p.substring(10).split("->", -1);
+                            if (kv.length == 2 && kv[0].equals(type)) {
+                                if (System.getenv("ANDWIND_DBG") != null) {
+                                    System.err.println("[DBG-CCPATCH] " + ownerClass
+                                            + " " + type + " -> " + kv[1]);
+                                }
+                                type = kv[1];
+                                patched = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (!patched && allCast && !type.equals(ownerClass)
                         && !type.equals("java/lang/Object")
                         && isAssignable(ownerClass, type)) {
-                    type = ownerClass;
+                    // 收窄前提：栈顶已可证明是当前类（否则会把接口引用错窄化成具体类，运行时 CCE）
+                    Object top = tr.top();
+                    String tc = classOf(top);
+                    if (tc != null && (tc.equals(ownerClass) || isAssignable(tc, ownerClass))) {
+                        type = ownerClass;
+                    }
                 }
                 tr.pop();
                 tr.push(type);
@@ -830,7 +859,8 @@ public final class NativeFix {
             boolean allCast = Boolean.getBoolean("andwind.allcast");
             boolean inScope = opcode == Opcodes.INVOKESPECIAL || opcode == Opcodes.INVOKEVIRTUAL
                     || opcode == Opcodes.INVOKEINTERFACE || opcode == Opcodes.INVOKESTATIC;
-            if (inScope && !name.equals("<init>")) {
+            boolean isCtor = name.equals("<init>");
+            if (inScope) {
                 Type[] argTypes = Type.getArgumentTypes(descriptor);
                 int argc = countArgSlots(descriptor);
                 int base = allCast ? 0
@@ -840,7 +870,7 @@ public final class NativeFix {
                     return;
                 }
                 boolean needObjCast = false;
-                if (opcode != Opcodes.INVOKESTATIC) {
+                if (!isCtor && opcode != Opcodes.INVOKESTATIC) {
                     if (!allCast) {
                         Object ref = tr.stack.get(base);
                         if (ref != null && ref.equals("int")) {
@@ -900,7 +930,7 @@ public final class NativeFix {
                     pos += at.getSort() == Type.LONG || at.getSort() == Type.DOUBLE ? 2 : 1;
                 }
                 if (needObjCast || anyArgCast) {
-                    boolean toVirtual = opcode == Opcodes.INVOKESPECIAL
+                    boolean toVirtual = !isCtor && opcode == Opcodes.INVOKESPECIAL
                             && !isAssignable(ownerClass, owner);
                     int[] slots = new int[argTypes.length];
                     for (int i = argTypes.length - 1; i >= 0; i--) {
@@ -1004,6 +1034,10 @@ public final class NativeFix {
         private int classAccess;
         private boolean hasInit;
         private boolean curIsInit;
+        private String[] curPatch;
+        /** dash 命名方法的桥接表：<原始名, desc, access>；underscore 调用方走桥接。 */
+        private final java.util.List<String[]> dashMethods = new java.util.ArrayList<>();
+        private final java.util.Set<String> declaredMethods = new java.util.HashSet<>();
 
         CV(ClassVisitor cv, boolean rewriteAll, JarFile jf, JarFile hf) {
             super(Opcodes.ASM9, cv);
@@ -1105,6 +1139,35 @@ public final class NativeFix {
                 g.visitEnd();
                 changed = true;
             }
+            // Kotlin dash 名方法（value class 实现）补 underscore 桥接：多维 dex 拷贝间命名不一致
+            for (String[] dm : dashMethods) {
+                String dashName = dm[0];
+                String ddesc = dm[1];
+                int daccess = Integer.parseInt(dm[2]);
+                String usName = dashName.replace('-', '_');
+                if (usName.equals(dashName) || declaredMethods.contains(usName + ddesc)) {
+                    continue;
+                }
+                boolean dstatic = (daccess & Opcodes.ACC_STATIC) != 0;
+                int bAccess = Opcodes.ACC_PUBLIC | (dstatic ? Opcodes.ACC_STATIC : 0);
+                GeneratorAdapter g = new GeneratorAdapter(
+                        super.visitMethod(bAccess, usName, ddesc, null, null),
+                        bAccess, usName, ddesc);
+                g.visitCode();
+                if (!dstatic) {
+                    g.loadThis();
+                }
+                g.loadArgs();
+                if (dstatic) {
+                    g.invokeStatic(Type.getObjectType(owner), new Method(dashName, ddesc));
+                } else {
+                    g.invokeVirtual(Type.getObjectType(owner), new Method(dashName, ddesc));
+                }
+                g.returnValue();
+                g.visitMaxs(0, 0);
+                g.visitEnd();
+                changed = true;
+            }
             super.visitEnd();
         }
 
@@ -1117,6 +1180,14 @@ public final class NativeFix {
                 changed = true;
             }
             curIsInit = name.equals("<init>");
+            curPatch = INSPATCH.get(owner + "." + name + descriptor);
+            if (curPatch != null && System.getenv("ANDWIND_DBG") != null) {
+                System.err.println("[DBG-PATCH] hit " + owner + "." + name + descriptor);
+            }
+            declaredMethods.add(name + descriptor);
+            if (name.indexOf('-') >= 0) {
+                dashMethods.add(new String[]{name, descriptor, String.valueOf(access)});
+            }
             boolean isNative = (access & Opcodes.ACC_NATIVE) != 0;
             if (name.equals("<init>")) {
                 hasInit = true;
@@ -1144,7 +1215,9 @@ public final class NativeFix {
                 String[] ownerRefBox = new String[1];
                 MethodVisitor tr2 = new TypeRepairAdapter2(repair1, tracker, access, name,
                         descriptor, owner, ownerRefBox);
-                MethodVisitor tr = new TypeRepairAdapter(tr2, tracker, allCast, owner, ownerRefBox);
+                TypeRepairAdapter tra = new TypeRepairAdapter(tr2, tracker, allCast, owner, ownerRefBox);
+                tra.setCurPatch(curPatch);
+                MethodVisitor tr = tra;
                 chain = tr;
             } else {
                 chain = new RepairAdapter(mv, name);
@@ -1153,6 +1226,18 @@ public final class NativeFix {
             return new MethodVisitor(Opcodes.ASM9, repairedChain) {
                 @Override
                 public void visitTypeInsn(int opcode, String type) {
+                    if (curPatch != null && opcode == Opcodes.INSTANCEOF) {
+                        for (String p : curPatch) {
+                            if (p.startsWith("INSTANCEOF:")) {
+                                String[] kv = p.substring(11).split("->", -1);
+                                if (kv.length == 2 && kv[0].equals(type)) {
+                                    CV.this.changed = true;
+                                    super.visitTypeInsn(opcode, kv[1]);
+                                    return;
+                                }
+                            }
+                        }
+                    }
                     if (Boolean.getBoolean("andwind.dbgrt")) {
                         System.err.println("[DBG-WRAP-TI] op=" + opcode + " " + type);
                     }
@@ -1237,6 +1322,15 @@ public final class NativeFix {
         static {
             EXCISE.put("com/bilibili/gripper/BiliApp.attachBaseContext(Landroid/content/Context;)V", "super");
         }
+
+        /** 针对性指令补丁：owner.method+desc -> "KIND:from->to"（如 INSTANCEOF:cuz->idl1）。 */
+        private static final java.util.Map<String, String[]> INSPATCH = new java.util.HashMap<>();
+
+        static {
+            // Dagger DoubleCheck 模式被翻译器改坏：守卫 instanceof 与 cast 目标应一致
+            INSPATCH.put("idl1.a(Lsua1;)Lsua1;", new String[]{"INSTANCEOF:cuz->idl1"});
+        }
+
 
         private static boolean isExcised(String owner, String name, String desc) {
             return "super".equals(EXCISE.get(owner + "." + name + desc));

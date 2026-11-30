@@ -404,9 +404,6 @@ def parse_and_check(data, spec):
         return False, "super"
     if bool(spec.get("access", 0) & 0x200) != bool(cls_access & 0x200):
         return False, "iface-mismatch"
-    # 具体类一个构造器都没有（dex 怪类）：翻译产物无法 new，宁可要桩（桩合成默认构造器）
-    if not (cls_access & 0x200) and not init_descs and not (spec.get("access", 0) & 0x400):
-        return False, "no-ctor"
     spec_inits = set()
     for m in spec.get("methods", []):
         if m["name"] == "<init>":
@@ -477,8 +474,13 @@ def main():
         ok_d, r_d = (parse_and_check(cand_d2j, spec) if cand_d2j else (False, "missing"))
         ok_e, r_e = (parse_and_check(cand_enj, spec) if cand_enj else (False, "missing"))
         # 策略：可解析的 d2j > 可解析的 enj > 行走器认可的 d2j > 行走器认可的 enj > 桩
-        parse_ok_d = cand_d2j is not None and not r_d.startswith("parse:")
-        parse_ok_e = cand_enj is not None and not r_e.startswith("parse:")
+        # 结构性损坏（magic/super/iface/ctor 缺失）不能算"可解析"；其余 walker 问题交给 NativeFix 修。
+        # 注意：dex 允许类没有构造器（Dalvik 按祖先链解析 <init>），no-ctor 不算损坏，保留真实翻译。
+        STRUCTURAL = {"magic", "super", "iface-mismatch", "ctor-missing"}
+        parse_ok_d = cand_d2j is not None and not r_d.startswith("parse:") \
+            and r_d not in STRUCTURAL
+        parse_ok_e = cand_enj is not None and not r_e.startswith("parse:") \
+            and r_e not in STRUCTURAL
         if parse_ok_d:
             picked[n] = cand_d2j
             stats["d2j"] += 1

@@ -143,6 +143,16 @@ def main():
             print("增强失败", cls, ex)
     print(f"[augment] 增强桩类 {patched} 个")
 
+    # 3) 导出全应用被引用的 <init> 签名，供 NativeFix 给无构造器类合成精确签名
+    n = 0
+    with open("work/needed_ctors.txt", "w", encoding="utf-8") as f:
+        for cls, sigs in needed.items():
+            for (mname, desc) in sigs:
+                if mname == "<init>":
+                    f.write(f"{cls}\t{desc}\n")
+                    n += 1
+    print(f"[augment] 导出被引用构造器签名 {n} 条 -> work/needed_ctors.txt")
+
     with zipfile.ZipFile(JAR, "w", zipfile.ZIP_DEFLATED) as zout:
         for n, data in entries.items():
             zout.writestr(n, data)

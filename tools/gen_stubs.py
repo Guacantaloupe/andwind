@@ -103,8 +103,10 @@ FIELDS_DB = {}
 """类字段库（name -> [{"name","desc","access","static"}]），由调用方设置；桩据此发射字段声明。"""
 
 NULL_RETURN_CLASSES = {
-    # 静态初始化链上的序列化工厂：返回 null 让 clinit 走完（后续使用点另行处理）
+    # 静态初始化链上的类：返回类型默认值而非抛异常（后续使用点另行处理）
     "kotlinx/serialization/json/JsonKt",
+    "b8v",  # 协程调度器桩：dispatch 空转、limitedParallelism 返回 null
+    "com/appsflyer/internal/AFa1tSDK",
 }
 
 

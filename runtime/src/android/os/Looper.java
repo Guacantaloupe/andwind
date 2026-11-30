@@ -24,7 +24,11 @@ public final class Looper {
     private static volatile Looper sMainLooper;
 
     public static Looper getMainLooper() {
-        return sMainLooper;
+        Looper m = sMainLooper;
+        if (m == null) {
+            m = andwind.launcher.RuntimeContext.getMainLooper();
+        }
+        return m;
     }
 
     static void markMainLooper(Looper looper) {

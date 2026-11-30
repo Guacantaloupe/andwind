@@ -72,9 +72,13 @@ public final class Main {
                         Constructor<?> ctor = appClass.getDeclaredConstructor();
                         ctor.setAccessible(true);
                         Object app = ctor.newInstance();
+                        if (app instanceof android.app.Application) {
+                            android.app.ActivityThread.registerApplication((android.app.Application) app);
+                        }
                         try {
                             Method attach = appClass.getMethod("attachBaseContext", contextClass);
-                            attach.invoke(app, new Object[] {null});
+                            attach.invoke(app, new Object[] {
+                                    andwind.launcher.RuntimeContext.createStubContext() });
                         } catch (NoSuchMethodException e) {
                             // ignore
                         }

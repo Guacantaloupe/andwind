@@ -2,10 +2,19 @@ package android.content;
 
 public class ContextWrapper extends Context {
     private Context mBase;
+    private static Context sFallbackBase;
     public ContextWrapper() {}
     public ContextWrapper(Context base) { mBase = base; }
     protected void attachBaseContext(Context base) { mBase = base; }
-    public Context getBaseContext() { return mBase != null ? mBase : this; }
+    public Context getBaseContext() {
+        if (mBase != null) {
+            return mBase;
+        }
+        if (sFallbackBase == null) {
+            sFallbackBase = new Context();
+        }
+        return sFallbackBase;
+    }
     @Override public String getPackageName() { return getBaseContext().getPackageName(); }
     @Override public java.io.File getFilesDir() { return getBaseContext().getFilesDir(); }
     @Override public java.io.File getCacheDir() { return getBaseContext().getCacheDir(); }

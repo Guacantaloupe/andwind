@@ -4,7 +4,19 @@ public class Handler {
     final Looper looper;
 
     public Handler() {
-        this(Looper.myLooper());
+        this(fallbackLooper());
+    }
+
+    private static Looper fallbackLooper() {
+        Looper me = Looper.myLooper();
+        if (me != null) {
+            return me;
+        }
+        Looper main = Looper.getMainLooper();
+        if (main != null) {
+            return main;
+        }
+        throw new RuntimeException("Can't create handler inside thread that has not called Looper.prepare()");
     }
 
     public Handler(Looper looper) {
