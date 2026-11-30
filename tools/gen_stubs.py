@@ -96,6 +96,59 @@ def params_count(desc):
     return n
 
 
+SPEC_DB = {}
+"""全类规格库（name -> spec），由调用方设置；用于解析桩超类的真实构造器签名。"""
+
+FIELDS_DB = {}
+"""类字段库（name -> [{"name","desc","access","static"}]），由调用方设置；桩据此发射字段声明。"""
+
+
+def _arg_types(desc):
+    """从方法描述符提取参数类型列表（元素首字符即类型码，引用类型整体保留）。"""
+    args, i = [], desc.index("(") + 1
+    while desc[i] != ")":
+        j = i
+        while desc[j] == "[":
+            j += 1
+        if desc[j] == "L":
+            j = desc.index(";", j)
+        args.append(desc[i:j + 1])
+        i = j + 1
+    return args
+
+
+def _push_default(t):
+    """压入类型 t 的默认常量。"""
+    c = t[0]
+    if c == "J":
+        return bytes([0x09])            # lconst_0
+    if c == "F":
+        return bytes([0x0B])            # fconst_0
+    if c == "D":
+        return bytes([0x0E])            # dconst_0
+    if c == "L" or c == "[":
+        return bytes([0x01])            # aconst_null
+    return bytes([0x03])                # iconst_0
+
+
+def _resolve_super_init(super_name):
+    """解析桩类构造器应调用的超类构造器：优先 ()V，否则取参数最少的真实构造器。
+
+    返回 (desc, defaults_code, extra_stack)。
+    """
+    s = SPEC_DB.get(super_name)
+    if s:
+        ctors = [m["desc"].replace(" ", "")
+                 for m in s.get("methods", []) if m["name"] == "<init>"]
+        if ctors:
+            ctors.sort(key=lambda d: (0 if d == "()V" else 1, len(d)))
+            desc = ctors[0]
+            code = b"".join(_push_default(t) for t in _arg_types(desc))
+            extra = sum(2 if t[0] in "JD" else 1 for t in _arg_types(desc))
+            return desc, code, extra
+    return "()V", b"", 0
+
+
 def build_stub_class(cls, info):
     cp = Cp()
     super_name = (info.get("super") or "Ljava/lang/Object;")
@@ -104,17 +157,20 @@ def build_stub_class(cls, info):
     interfaces = []
     for i in info.get("interfaces", []):
         i = i[1:-1] if i.startswith("L") else i
-        if i and "/" in i:
+        if i:
             interfaces.append(i)
-    if "/" not in super_name:
+    if not super_name:
         super_name = "java/lang/Object"
+
+    is_interface = (info.get("access", 0) & 0x200) != 0
 
     this_idx = cp.cls(cls)
     super_idx = cp.cls(super_name)
     iface_idx = [cp.cls(i) for i in interfaces]
 
     code_attr = cp.utf8("Code")
-    init_ref = cp.method_ref("java/lang/Object", "<init>", "()V")
+    sup_init_desc, sup_init_args, sup_init_extra = _resolve_super_init(super_name)
+    init_ref = cp.method_ref(super_name, "<init>", sup_init_desc)
     ex_cls = cp.cls("java/lang/UnsupportedOperationException")
     ex_init = cp.method_ref("java/lang/UnsupportedOperationException", "<init>",
                             "(Ljava/lang/String;)V")
@@ -147,11 +203,10 @@ def build_stub_class(cls, info):
 
     # <init>（规格里已有 ()V 构造器时跳过默认构造器，避免重复）
     spec_init_descs = {m["desc"].replace(" ", "") for m in info.get("methods", []) if m["name"] == "<init>"}
-    if "()V" not in spec_init_descs:
-        init_code = bytes([0x2A, 0xB7]) + u2(init_ref) + bytes([0xB1])
-        emit("<init>", "()V", 0x0001, init_code, 1, 1)
+    if not is_interface and "()V" not in spec_init_descs:
+        init_code = bytes([0x2A]) + sup_init_args + bytes([0xB7]) + u2(init_ref) + bytes([0xB1])
+        emit("<init>", "()V", 0x0001, init_code, 1 + sup_init_extra, 1)
 
-    ex_init_super = cp.method_ref(super_name, "<init>", "()V")
     FRAMEWORK_SKIP = {
         "attachBaseContext", "onCreate", "onStart", "onResume", "onPause", "onStop",
         "onDestroy", "onRestart", "onSaveInstanceState", "onRestoreInstanceState",
@@ -174,6 +229,16 @@ def build_stub_class(cls, info):
             continue
         desc = m["desc"].replace(" ", "")
         access = m.get("access", 0x0001) & 0x0FFF
+        # 非法组合消毒：public/private/protected 至多保留一个（d2j 会产出 0x3）
+        if access & 0x0001:
+            access &= ~0x0006
+        elif access & 0x0004:
+            access &= ~0x0002
+        if is_interface:
+            if name in ("<init>", "<clinit>"):
+                continue
+            emit(name, desc, (access | 0x0401) & ~0x000E, None, 0, 0)
+            continue
         access &= ~(ACC_NATIVE | ACC_ABSTRACT)
         if name == "<clinit>":
             emit("<clinit>", "()V", ACC_STATIC, bytes([0xB1]), 0, 0)
@@ -181,17 +246,13 @@ def build_stub_class(cls, info):
         if name == "<init>":
             code = bytearray()
             code += bytes([0x2A])
-            code += bytes([0xB7]) + u2(ex_init_super)
-            code += bytes([0xBB]) + u2(ex_cls)
-            code += bytes([0x59])
-            if ex_msg < 256:
-                code += bytes([0x12, ex_msg])
-            else:
-                code += bytes([0x13]) + u2(ex_msg)
-            code += bytes([0xB7]) + u2(ex_init)
-            code += bytes([0xBF])
+            code += sup_init_args
+            code += bytes([0xB7]) + u2(init_ref)
+            code += bytes([0xB1])
             ml = params_count(desc) + 1
-            emit("<init>", desc, access | 0x0001, bytes(code), 3, max(1, ml))
+            cvis = access & 0x0007
+            emit("<init>", desc, access if cvis else access | 0x0001, bytes(code),
+                 max(1, 1 + sup_init_extra), max(1, ml))
             continue
         code = bytearray()
         code += bytes([0xBB]) + u2(ex_cls)
@@ -203,17 +264,28 @@ def build_stub_class(cls, info):
         code += bytes([0xB7]) + u2(ex_init)
         code += bytes([0xBF])
         ml = params_count(desc) + (0 if (access & ACC_STATIC) else 1)
-        emit(name, desc, access | 0x0001, bytes(code), 3, max(1, ml))
+        # 可见性缺省才补 public；private/protected 保持（避免 0x3 非法组合）
+        vis = access & 0x0007
+        emit(name, desc, access if vis else access | 0x0001, bytes(code), 3, max(1, ml))
+
+    # 字段声明（来自 dex 字段库；无初始值，JVM 默认零值）——先注册 CP 项再序列化
+    field_entries = []
+    for f in FIELDS_DB.get(cls, []):
+        fdesc = f["desc"].replace(" ", "")
+        field_entries.append((f.get("access", 0x0001) & 0x0FFF,
+                              cp.utf8(f["name"]), cp.utf8(fdesc)))
 
     out = bytearray()
     out += u4(0xCAFEBABE) + u2(0) + u2(50)
     out += cp.bytes()
-    access_flags = 0x0021
+    access_flags = 0x0601 if is_interface else 0x0021
     out += u2(access_flags) + u2(this_idx) + u2(super_idx)
     out += u2(len(iface_idx))
     for i in iface_idx:
         out += u2(i)
-    out += u2(0)
+    out += u2(len(field_entries))
+    for facc, nidx, didx in field_entries:
+        out += u2(facc) + u2(nidx) + u2(didx) + u2(0)
     out += u2(nmethods) + methods
     out += u2(0)
     return bytes(out)
@@ -222,6 +294,7 @@ def build_stub_class(cls, info):
 def main():
     spec_file, app_jar = sys.argv[1], sys.argv[2]
     spec = json.loads(Path(spec_file).read_text(encoding="utf-8"))
+    SPEC_DB.update(spec)
     with zipfile.ZipFile(app_jar, "a", zipfile.ZIP_DEFLATED) as z:
         existing = set(z.namelist())
         added = 0

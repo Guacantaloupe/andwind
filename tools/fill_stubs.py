@@ -19,6 +19,11 @@ JAR = "apps/com.bilibili.app.in/translated/app_raw.jar"
 
 def main():
     missing = json.load(open("work/missing_classes.json", encoding="utf-8"))
+    gs.SPEC_DB = missing
+    try:
+        gs.FIELDS_DB = json.load(open("work/field_spec.json", encoding="utf-8"))
+    except OSError:
+        pass
     z = zipfile.ZipFile(JAR)
     have = set(n[:-6] for n in z.namelist() if n.endswith(".class"))
     z.close()

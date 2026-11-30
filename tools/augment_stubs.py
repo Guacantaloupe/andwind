@@ -71,6 +71,11 @@ def parse_cp_refs(data):
 
 def main():
     full = json.load(open("work/full_spec.json", encoding="utf-8"))
+    gs.SPEC_DB = full
+    try:
+        gs.FIELDS_DB = json.load(open("work/field_spec.json", encoding="utf-8"))
+    except OSError:
+        pass
     zin = zipfile.ZipFile(JAR)
     entries = {n: zin.read(n) for n in zin.namelist()}
     zin.close()
@@ -86,12 +91,28 @@ def main():
         for owner, mname, desc in refs:
             needed.setdefault(owner, set()).add((mname, desc.replace(" ", "")))
 
+    # 1.5) 修复期合成构造器（NativeFix 修复 new/init 配对后产生的新签名需求）
+    import os
+    synth_path = "work/synth_ctors.txt"
+    if os.path.exists(synth_path):
+        with open(synth_path, encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line or "	" not in line:
+                    continue
+                cls, desc = line.split("	", 1)
+                needed.setdefault(cls, set()).add(("<init>", desc.replace(" ", "")))
+        os.remove(synth_path)
+
     # 2) 找桩类并增强
     patched = 0
     for cls, sigs in needed.items():
         n = cls + ".class"
         data = entries.get(n)
         if data is None or len(data) > STUB_MAX_SIZE:
+            continue
+        # 只允许再生成真正的桩（含桩标记）；真实翻译类再小也不能降级成无字段桩
+        if b"Andwind stub:" not in data:
             continue
         refs_own = parse_cp_refs(data)
         if refs_own is None:

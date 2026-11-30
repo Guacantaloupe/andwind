@@ -359,6 +359,7 @@ def parse_and_check(data, spec):
             return None
 
         pos = i
+        cls_access = struct.unpack(">H", data[pos:pos + 2])[0]
         this_idx = struct.unpack(">H", data[pos + 2:pos + 4])[0]
         super_idx = struct.unpack(">H", data[pos + 4:pos + 6])[0]
         this_name = name_of(this_idx)
@@ -401,6 +402,11 @@ def parse_and_check(data, spec):
         exp_super = exp_super[1:-1]
     if super_name != exp_super and exp_super != "java/lang/Object":
         return False, "super"
+    if bool(spec.get("access", 0) & 0x200) != bool(cls_access & 0x200):
+        return False, "iface-mismatch"
+    # 具体类一个构造器都没有（dex 怪类）：翻译产物无法 new，宁可要桩（桩合成默认构造器）
+    if not (cls_access & 0x200) and not init_descs and not (spec.get("access", 0) & 0x400):
+        return False, "no-ctor"
     spec_inits = set()
     for m in spec.get("methods", []):
         if m["name"] == "<init>":
@@ -425,6 +431,11 @@ def parse_and_check(data, spec):
 
 def main():
     full = json.load(open("work/full_spec.json", encoding="utf-8"))
+    gs.SPEC_DB = full
+    try:
+        gs.FIELDS_DB = json.load(open("work/field_spec.json", encoding="utf-8"))
+    except OSError:
+        pass
     d2j = {}
     for jar in sorted(glob.glob("work/bili_jars/*.jar")):
         with zipfile.ZipFile(jar) as z:
@@ -445,7 +456,7 @@ def main():
         n = cls + ".class"
         if ("$srcs_legacy" in cls or cls.startswith("com/bilibili/lib/spy/")
                 or cls == "xu32" or cls.startswith("xu32$")
-                or cls in ("clc0", "dqb")):
+                or cls in ("clc0", "dqb", "b8v")):
             try:
                 picked[n] = gs.build_stub_class(cls, spec)
                 stats["stub"] += 1

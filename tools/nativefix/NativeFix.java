@@ -173,8 +173,67 @@ public final class NativeFix {
             this.ownerClass = ownerClass;
         }
 
+        private java.util.ArrayDeque<String> objNewBuf = new java.util.ArrayDeque<>();
+        private boolean dbgHere;
+
+        private void flushObjNewBuf() {
+            while (!objNewBuf.isEmpty()) {
+                String item = objNewBuf.pollFirst();
+                String[] parts = item.split("\\|", -1);
+                switch (parts[0]) {
+                    case "new":
+                        super.visitTypeInsn(Opcodes.NEW, parts[1]);
+                        break;
+                    case "dup":
+                        super.visitInsn(Opcodes.DUP);
+                        break;
+                    case "init":
+                        super.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/lang/Object", "<init>", "()V", false);
+                        tr.pop();
+                        tr.push("java/lang/Object");
+                        break;
+                    default:
+                        break;
+                }
+            }
+        }
+
         @Override
         public void visitTypeInsn(int opcode, String type) {
+            if (Boolean.getBoolean("andwind.dbgrt")) {
+                System.err.println("[DBG-TI] op=" + opcode + " type=" + type + " bufsize=" + objNewBuf.size());
+            }
+            if (opcode == Opcodes.NEW && type.equals("java/lang/Object")) {
+                if (Boolean.getBoolean("andwind.dbgrt")) {
+                    System.err.println("[DBG-ON] buffered NEW Object");
+                }
+                objNewBuf.add("new|java/lang/Object");
+                tr.push("uninit:java/lang/Object");
+                return;
+            }
+            if (Boolean.getBoolean("andwind.dbgrt") && opcode == Opcodes.CHECKCAST) {
+                System.err.println("[DBG-ON] cc=" + type + " bufsize=" + objNewBuf.size()
+                        + " items=" + objNewBuf);
+            }
+            if (opcode == Opcodes.CHECKCAST && !type.equals("java/lang/Object")
+                    && objNewBuf.size() >= 3) {
+                String[] items = objNewBuf.toArray(new String[0]);
+                if (items[0].startsWith("new|") && items[1].equals("dup")
+                        && items[2].startsWith("init")) {
+                    objNewBuf.clear();
+                    tr.pop();
+                    super.visitTypeInsn(Opcodes.NEW, type);
+                    super.visitInsn(Opcodes.DUP);
+                    super.visitMethodInsn(Opcodes.INVOKESPECIAL, type, "<init>", "()V", false);
+                    super.visitTypeInsn(Opcodes.CHECKCAST, type);
+                    tr.pop();
+                    tr.push("uninit:" + type);
+                    tr.pop();
+                    tr.push(type);
+                    return;
+                }
+            }
+            flushObjNewBuf();
             if (opcode == Opcodes.NEW) {
                 tr.push("uninit:" + type);
             } else if (opcode == Opcodes.ANEWARRAY || opcode == Opcodes.NEWARRAY) {
@@ -203,6 +262,9 @@ public final class NativeFix {
 
         @Override
         public void visitVarInsn(int opcode, int var) {
+            if (!objNewBuf.isEmpty()) {
+                flushObjNewBuf();
+            }
             if (opcode == Opcodes.ALOAD) {
                 tr.push(var < tr.locals.size() ? tr.locals.get(var) : "obj");
             } else if (opcode == Opcodes.ASTORE) {
@@ -221,6 +283,46 @@ public final class NativeFix {
 
         @Override
         public void visitFieldInsn(int opcode, String owner, String name, String descriptor) {
+            char c0 = descriptor.charAt(0);
+            if (Boolean.getBoolean("andwind.dbgrt") && !objNewBuf.isEmpty()) {
+                System.err.println("[DBG-FI] op=" + opcode + " field=" + name
+                        + " desc=" + descriptor + " buf=" + objNewBuf);
+            }
+            if (!objNewBuf.isEmpty() && (opcode == Opcodes.PUTSTATIC || opcode == Opcodes.PUTFIELD)
+                    && c0 == 'L') {
+                String[] items = objNewBuf.toArray(new String[0]);
+                boolean pat2 = items.length == 2 && items[0].equals("new|java/lang/Object")
+                        && items[1].equals("dup");
+                boolean pat3 = items.length == 3 && items[0].equals("new|java/lang/Object")
+                        && items[1].equals("dup") && items[2].equals("init");
+                if (pat2 || pat3) {
+                    objNewBuf.clear();
+                    String f = descriptor.substring(1, descriptor.length() - 1);
+                    for (int k = 0; k < items.length; k++) {
+                        tr.pop();
+                    }
+                    super.visitTypeInsn(Opcodes.NEW, f);
+                    super.visitInsn(Opcodes.DUP);
+                    super.visitMethodInsn(Opcodes.INVOKESPECIAL, f, "<init>", "()V", false);
+                    synchronized (sSynthCtors) {
+                        sSynthCtors.add(new String[]{f, "()V"});
+                    }
+                    tr.push(f);
+                    if (opcode == Opcodes.PUTFIELD) {
+                        maybeCastValue(descriptor);
+                        tr.pop();
+                        tr.pop();
+                    } else {
+                        maybeCastValue(descriptor);
+                        tr.pop();
+                    }
+                    super.visitFieldInsn(opcode, owner, name, descriptor);
+                    return;
+                }
+            }
+            if (!objNewBuf.isEmpty()) {
+                flushObjNewBuf();
+            }
             char c = descriptor.charAt(0);
             boolean wide = c == 'J' || c == 'D';
             String refType = c == 'L' ? "obj" : (c == '[' ? "arr" : "int");
@@ -274,6 +376,15 @@ public final class NativeFix {
         @Override
         public void visitMethodInsn(int opcode, String owner, String name,
                                     String descriptor, boolean isInterface) {
+            if (opcode == Opcodes.INVOKESPECIAL && name.equals("<init>")
+                    && owner.equals("java/lang/Object") && !objNewBuf.isEmpty()) {
+                if (Boolean.getBoolean("andwind.dbgrt")) {
+                    System.err.println("[DBG-ON] buffered init, bufsize=" + objNewBuf.size());
+                }
+                objNewBuf.add("init");
+                return;
+            }
+            flushObjNewBuf();
             int argc = countArgSlots(descriptor);
             if (name.equals("<init>")) {
                 Object top = tr.pop();
@@ -305,6 +416,15 @@ public final class NativeFix {
 
         @Override
         public void visitInsn(int opcode) {
+            if (opcode == Opcodes.DUP && !objNewBuf.isEmpty()) {
+                objNewBuf.add("dup");
+                Object t = tr.top();
+                tr.push(t == null ? "obj" : t);
+                return;
+            }
+            if (!objNewBuf.isEmpty()) {
+                flushObjNewBuf();
+            }
             if (opcode == Opcodes.ARETURN) {
                 Object t = tr.top();
                 String r = tr.ret();
@@ -339,6 +459,9 @@ public final class NativeFix {
 
         @Override
         public void visitLdcInsn(Object value) {
+            if (!objNewBuf.isEmpty()) {
+                flushObjNewBuf();
+            }
             if (value instanceof Long || value instanceof Double) {
                 tr.push("int");
                 tr.push("int");
@@ -353,6 +476,9 @@ public final class NativeFix {
 
         @Override
         public void visitIntInsn(int opcode, int operand) {
+            if (!objNewBuf.isEmpty()) {
+                flushObjNewBuf();
+            }
             if (opcode == Opcodes.BIPUSH || opcode == Opcodes.SIPUSH) {
                 tr.push("int");
             } else {
@@ -366,6 +492,9 @@ public final class NativeFix {
         public void visitInvokeDynamicInsn(String name, String descriptor,
                                            org.objectweb.asm.Handle bootstrapMethodObject,
                                            Object... bootstrapMethodArguments) {
+            if (!objNewBuf.isEmpty()) {
+                flushObjNewBuf();
+            }
             int argc = countArgSlots(descriptor);
             for (int i = 0; i < argc; i++) {
                 tr.pop();
@@ -380,6 +509,9 @@ public final class NativeFix {
 
         @Override
         public void visitMultiANewArrayInsn(String descriptor, int numDimensions) {
+            if (!objNewBuf.isEmpty()) {
+                flushObjNewBuf();
+            }
             tr.pop();
             tr.push("arr");
             super.visitMultiANewArrayInsn(descriptor, numDimensions);
@@ -407,11 +539,8 @@ public final class NativeFix {
             if (inScope && !name.equals("<init>")) {
                 Type[] argTypes = Type.getArgumentTypes(descriptor);
                 int argc = countArgSlots(descriptor);
-                int base = tr.stack.size() - argc - (opcode == Opcodes.INVOKESTATIC ? 0 : 1);
-                if (allCast && base < 0) {
-                    super.visitMethodInsn(opcode, owner, name, descriptor, isInterface);
-                    return;
-                }
+                int base = allCast ? 0
+                        : tr.stack.size() - argc - (opcode == Opcodes.INVOKESTATIC ? 0 : 1);
                 if (base < 0) {
                     super.visitMethodInsn(opcode, owner, name, descriptor, isInterface);
                     return;
@@ -434,8 +563,14 @@ public final class NativeFix {
                     } else if (opcode == Opcodes.INVOKESPECIAL) {
                         if (owner.equals(ownerClass)) {
                             needObjCast = true;
+                        } else if (allCast) {
+                            if (isAssignable(ownerClass, owner)) {
+                                super.visitMethodInsn(opcode, owner, name, descriptor, isInterface);
+                                return;
+                            }
+                            needObjCast = true;
                         } else {
-                            Object ref0 = tr.stack.get(base);
+                            Object ref0 = base < tr.stack.size() ? tr.stack.get(base) : null;
                             String c0 = classOf(ref0);
                             boolean looksSuper = c0 == null || c0.equals("this")
                                     || c0.equals(ownerClass) || isAssignable(c0, owner);
@@ -455,18 +590,24 @@ public final class NativeFix {
                 for (int i = 0; i < argTypes.length; i++) {
                     Type at = argTypes[i];
                     if (at.getSort() == Type.OBJECT) {
-                        Object v = pos < tr.stack.size() ? tr.stack.get(pos) : null;
-                        String cv = classOf(v);
-                        String want = at.getInternalName();
-                        if (allCast || cv == null
-                                || (!cv.equals(want) && !isAssignable(cv, want))) {
+                        if (allCast) {
                             castArg[i] = true;
                             anyArgCast = true;
+                        } else {
+                            Object v = pos < tr.stack.size() ? tr.stack.get(pos) : null;
+                            String cv = classOf(v);
+                            String want = at.getInternalName();
+                            if (cv == null || (!cv.equals(want) && !isAssignable(cv, want))) {
+                                castArg[i] = true;
+                                anyArgCast = true;
+                            }
                         }
                     }
                     pos += at.getSort() == Type.LONG || at.getSort() == Type.DOUBLE ? 2 : 1;
                 }
                 if (needObjCast || anyArgCast) {
+                    boolean toVirtual = opcode == Opcodes.INVOKESPECIAL
+                            && !isAssignable(ownerClass, owner);
                     int[] slots = new int[argTypes.length];
                     for (int i = argTypes.length - 1; i >= 0; i--) {
                         slots[i] = newLocal(argTypes[i]);
@@ -481,6 +622,11 @@ public final class NativeFix {
                             checkCast(argTypes[i]);
                         }
                     }
+                    if (toVirtual) {
+                        super.visitMethodInsn(Opcodes.INVOKEVIRTUAL, owner, name,
+                                descriptor, false);
+                        return;
+                    }
                 }
             }
             super.visitMethodInsn(opcode, owner, name, descriptor, isInterface);
@@ -488,6 +634,8 @@ public final class NativeFix {
     }
 
     /** new X 配错 init 所有者时改写为 X.<init>。 */
+    private static final java.util.List<String[]> sSynthCtors = new java.util.ArrayList<>();
+
     private static final class RepairAdapter extends MethodVisitor {
         private final java.util.ArrayDeque<String> pendingNew = new java.util.ArrayDeque<>();
         private final String methodName;
@@ -515,6 +663,9 @@ public final class NativeFix {
                 String c = pendingNew.peek();
                 if (c != null && !c.equals("java/lang/Object") && !c.equals(owner)) {
                     pendingNew.pop();
+                    synchronized (sSynthCtors) {
+                        sSynthCtors.add(new String[]{c, descriptor});
+                    }
                     super.visitMethodInsn(opcode, c, name, descriptor, isInterface);
                     return;
                 }
@@ -530,14 +681,17 @@ public final class NativeFix {
         boolean changed;
         int nativeMethods;
         private final boolean rewriteAll;
+        private final JarFile jf;
         private String owner;
         private String superName;
         private int classAccess;
         private boolean hasInit;
+        private boolean curIsInit;
 
-        CV(ClassVisitor cv, boolean rewriteAll) {
+        CV(ClassVisitor cv, boolean rewriteAll, JarFile jf) {
             super(Opcodes.ASM9, cv);
             this.rewriteAll = rewriteAll;
+            this.jf = jf;
         }
 
         @Override
@@ -576,7 +730,9 @@ public final class NativeFix {
         @Override
         public void visitEnd() {
             if ((classAccess & Opcodes.ACC_INTERFACE) == 0 && !hasInit
-                    && !owner.equals("java/lang/Object")) {
+                    && !owner.equals("java/lang/Object")
+                    && (superName == null || superName.equals("java/lang/Object")
+                        || superHasDefaultCtor(superName))) {
                 org.objectweb.asm.commons.GeneratorAdapter g =
                         new org.objectweb.asm.commons.GeneratorAdapter(
                                 super.visitMethod(Opcodes.ACC_PUBLIC, "<init>", "()V", null, null),
@@ -596,7 +752,12 @@ public final class NativeFix {
         @Override
         public MethodVisitor visitMethod(int access, String name, String descriptor,
                                          String signature, String[] exceptions) {
+            int rawAccess = access;
             access = sanitizeMethodAccess(access);
+            if (access != rawAccess) {
+                changed = true;
+            }
+            curIsInit = name.equals("<init>");
             boolean isNative = (access & Opcodes.ACC_NATIVE) != 0;
             if (name.equals("<init>")) {
                 hasInit = true;
@@ -612,22 +773,67 @@ public final class NativeFix {
                 return null;
             }
             MethodVisitor mv = super.visitMethod(access, name, descriptor, signature, exceptions);
+            if (rewriteAll && isExcised(owner, name, descriptor)) {
+                emitSuperBody(mv, name, descriptor);
+                return null;
+            }
             final MethodVisitor chain;
             if (rewriteAll) {
                 MethodVisitor repair1 = new RepairAdapter(mv, name);
                 SelfTracker tracker = new SelfTracker(owner, access, name, descriptor);
                 boolean allCast = Boolean.getBoolean("andwind.allcast");
-                MethodVisitor tr = new TypeRepairAdapter(repair1, tracker, allCast, owner);
-                MethodVisitor tr2 = new TypeRepairAdapter2(tr, tracker, access, name, descriptor, owner);
-                chain = tr2;
+                MethodVisitor tr2 = new TypeRepairAdapter2(repair1, tracker, access, name, descriptor, owner);
+                MethodVisitor tr = new TypeRepairAdapter(tr2, tracker, allCast, owner);
+                chain = tr;
             } else {
                 chain = new RepairAdapter(mv, name);
             }
             final MethodVisitor repairedChain = chain;
             return new MethodVisitor(Opcodes.ASM9, repairedChain) {
                 @Override
+                public void visitTypeInsn(int opcode, String type) {
+                    if (Boolean.getBoolean("andwind.dbgrt")) {
+                        System.err.println("[DBG-WRAP-TI] op=" + opcode + " " + type);
+                    }
+                    super.visitTypeInsn(opcode, type);
+                }
+
+                @Override
+                public void visitInsn(int opcode) {
+                    if (Boolean.getBoolean("andwind.dbgrt")) {
+                        System.err.println("[DBG-WRAP-IN] op=" + opcode);
+                    }
+                    super.visitInsn(opcode);
+                }
+
+                @Override
+                public void visitFieldInsn(int opcode, String owner, String name, String descriptor) {
+                    if (Boolean.getBoolean("andwind.dbgrt")) {
+                        System.err.println("[DBG-WRAP-FI] op=" + opcode + " " + name);
+                    }
+                    super.visitFieldInsn(opcode, owner, name, descriptor);
+                }
+
+                @Override
+                public void visitMaxs(int maxStack, int maxLocals) {
+                    if (Boolean.getBoolean("andwind.dbgrt")) {
+                        System.err.println("[DBG-WRAP-MAXS]");
+                    }
+                    super.visitMaxs(maxStack, maxLocals);
+                }
+
+                @Override
                 public void visitMethodInsn(int opcode, String owner, String name,
                                             String descriptor, boolean isInterface) {
+                    // 构造器里调 Object.<init> 但真实超类不是 Object（d2j 损坏）：重定向到超类 ()V
+                    if (opcode == Opcodes.INVOKESPECIAL && curIsInit
+                            && "java/lang/Object".equals(owner) && "<init>".equals(name)
+                            && superName != null && !superName.equals("java/lang/Object")
+                            && superHasDefaultCtor(superName)) {
+                        CV.this.changed = true;
+                        super.visitMethodInsn(opcode, superName, name, descriptor, isInterface);
+                        return;
+                    }
                     if (opcode == Opcodes.INVOKESTATIC && "java/lang/System".equals(owner)) {
                         if ("loadLibrary".equals(name)) {
                             CV.this.changed = true;
@@ -647,6 +853,108 @@ public final class NativeFix {
                     super.visitMethodInsn(opcode, owner, name, descriptor, isInterface);
                 }
             };
+        }
+
+
+        private static final java.util.Map<String, String> EXCISE = new java.util.HashMap<>();
+
+        static {
+            EXCISE.put("com/bilibili/gripper/BiliApp.attachBaseContext(Landroid/content/Context;)V", "super");
+        }
+
+        private static boolean isExcised(String owner, String name, String desc) {
+            return "super".equals(EXCISE.get(owner + "." + name + desc));
+        }
+
+        private static final java.util.Map<String, Boolean> sDefaultCtorCache = new java.util.HashMap<>();
+
+        /** 超类（从输入 jar 的原始字节）是否有 ()V 构造器——声明了，或将会被 visitEnd 合成。 */
+        private boolean superHasDefaultCtor(String superName) {
+            Boolean hit = sDefaultCtorCache.get(superName);
+            if (hit != null) {
+                return hit;
+            }
+            boolean result = false;
+            try {
+                java.util.jar.JarEntry e = jf.getJarEntry(superName + ".class");
+                if (e != null) {
+                    byte[] data;
+                    try (InputStream in = jf.getInputStream(e)) {
+                        data = in.readAllBytes();
+                    }
+                    ClassReader scr = new ClassReader(data);
+                    boolean[] found = new boolean[1];
+                    int[] accessOut = new int[1];
+                    scr.accept(new ClassVisitor(Opcodes.ASM9) {
+                        @Override
+                        public void visit(int version, int access, String name, String signature,
+                                          String superName, String[] interfaces) {
+                            accessOut[0] = access;
+                        }
+
+                        @Override
+                        public MethodVisitor visitMethod(int a, String n, String d,
+                                                         String sig, String[] ex) {
+                            if ("<init>".equals(n) && "()V".equals(d)) {
+                                found[0] = true;
+                            }
+                            return null;
+                        }
+                    }, ClassReader.SKIP_CODE | ClassReader.SKIP_FRAMES | ClassReader.SKIP_DEBUG);
+                    // 无声明构造器的非接口类会被 visitEnd 合成 public <init>()V
+                    result = found[0]
+                            || (accessOut[0] & Opcodes.ACC_INTERFACE) == 0;
+                }
+            } catch (Throwable t) {
+                result = false;
+            }
+            if (sDefaultCtorCache.size() > 200000) {
+                sDefaultCtorCache.clear();
+            }
+            sDefaultCtorCache.put(superName, result);
+            return result;
+        }
+
+        private void emitSuperBody(MethodVisitor mv, String name, String descriptor) {
+            if (mv == null) {
+                return;
+            }
+            changed = true;
+            GeneratorAdapter g = new GeneratorAdapter(mv, Opcodes.ACC_PUBLIC, name, descriptor);
+            g.visitCode();
+            g.loadThis();
+            for (Type t : Type.getArgumentTypes(descriptor)) {
+                // 依次加载参数（在 loadThis 之后按序 loadArg）
+            }
+            g.loadArgs();
+            g.invokeConstructor(Type.getObjectType(superName == null ? "java/lang/Object" : superName),
+                    new Method(name, descriptor));
+            Type ret = Type.getReturnType(descriptor);
+            if (ret.getSort() == Type.VOID) {
+                g.returnValue();
+            } else {
+                switch (ret.getSort()) {
+                    case Type.OBJECT:
+                    case Type.ARRAY:
+                        g.visitInsn(Opcodes.ACONST_NULL);
+                        break;
+                    case Type.LONG:
+                        g.push(0L);
+                        break;
+                    case Type.FLOAT:
+                        g.push(0.0f);
+                        break;
+                    case Type.DOUBLE:
+                        g.push(0.0);
+                        break;
+                    default:
+                        g.push(0);
+                        break;
+                }
+                g.returnValue();
+            }
+            g.visitMaxs(0, 0);
+            g.visitEnd();
         }
 
         private void emitNativeBody(MethodVisitor mv, int access, String name,
@@ -753,7 +1061,7 @@ public final class NativeFix {
                                 }
                             }
                         };
-                        CV cv = new CV(cw, rewriteAll);
+                        CV cv = new CV(cw, rewriteAll, jf);
                         try {
                             cr.accept(cv, rewriteAll ? ClassReader.EXPAND_FRAMES : 0);
                             if (cv.changed) {
@@ -765,6 +1073,9 @@ public final class NativeFix {
                                 throw e;
                             }
                             System.err.println("[nativefix] FRAME-FAIL " + entry.getName() + ": " + e);
+                            if (System.getenv("ANDWIND_DBG") != null) {
+                                e.printStackTrace();
+                            }
                         }
                     }
                     out.putNextEntry(new JarEntry(entry.getName()));
@@ -772,6 +1083,22 @@ public final class NativeFix {
                     out.closeEntry();
                 }
             }
+        }
+        try {
+            java.nio.file.Path dir = java.nio.file.Paths.get("work");
+            java.nio.file.Files.createDirectories(dir);
+            java.nio.file.Path out = dir.resolve("synth_ctors.txt");
+            synchronized (sSynthCtors) {
+                java.util.List<String> lines = new java.util.ArrayList<>();
+                if (java.nio.file.Files.exists(out)) {
+                    lines.addAll(java.nio.file.Files.readAllLines(out));
+                }
+                for (String[] e : sSynthCtors) {
+                    lines.add(e[0] + "	" + e[1]);
+                }
+                java.nio.file.Files.write(out, lines);
+            }
+        } catch (Throwable ignored) {
         }
         System.out.println("[nativefix] 改写 native 方法 " + fixed + " 个 -> " + args[1]);
     }
