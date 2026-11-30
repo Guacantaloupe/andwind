@@ -76,6 +76,10 @@ def main():
         gs.FIELDS_DB = json.load(open("work/field_spec.json", encoding="utf-8"))
     except OSError:
         pass
+    try:
+        gs.FRAMEWORK_METHODS = json.load(open("work/framework_methods.json", encoding="utf-8"))
+    except OSError:
+        pass
     zin = zipfile.ZipFile(JAR)
     entries = {n: zin.read(n) for n in zin.namelist()}
     zin.close()

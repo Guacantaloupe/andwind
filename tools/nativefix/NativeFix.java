@@ -344,28 +344,137 @@ public final class NativeFix {
 
         private java.util.ArrayDeque<String> objNewBuf = new java.util.ArrayDeque<>();
         private boolean dbgHere;
+        /** 供应商延迟区：最近 aload 的槽位（checkcast 触发链改写用）。 */
+        private int lastLoadVar = -1;
 
-        private void flushObjNewBuf() {
-            while (!objNewBuf.isEmpty()) {
-                String item = objNewBuf.pollFirst();
+        /** 缓冲重放：newType 非空时把 new/init 所有者替换为 newType（参数原样重放）。跟踪器在缓冲时已更新，此处只发射。 */
+        private void replayBuf(java.util.ArrayDeque<String> buf, String newType) {
+            for (String item : buf) {
                 String[] parts = item.split("\\|", -1);
                 switch (parts[0]) {
-                    case "new":
-                        super.visitTypeInsn(Opcodes.NEW, parts[1]);
+                    case "new": {
+                        String t = newType != null ? newType : parts[1];
+                        super.visitTypeInsn(Opcodes.NEW, t);
                         break;
+                    }
                     case "dup":
                         super.visitInsn(Opcodes.DUP);
                         break;
-                    case "init":
-                        // init|<owner>：按原所有者发出（含 Object）
-                        super.visitMethodInsn(Opcodes.INVOKESPECIAL, parts[1], "<init>", "()V", false);
-                        tr.pop();
-                        tr.push(parts[1]);
+                    case "argI":
+                        super.visitInsn(Integer.parseInt(parts[1]));
                         break;
+                    case "argV":
+                        super.visitVarInsn(Integer.parseInt(parts[1]), Integer.parseInt(parts[2]));
+                        break;
+                    case "argT":
+                    case "postT":
+                        super.visitTypeInsn(Opcodes.CHECKCAST, parts[1]);
+                        break;
+                    case "store":
+                        super.visitVarInsn(Integer.parseInt(parts[1]), Integer.parseInt(parts[2]));
+                        break;
+                    case "dal":
+                        super.visitVarInsn(Opcodes.ALOAD, Integer.parseInt(parts[1]));
+                        break;
+                    case "dmi":
+                        super.visitMethodInsn(Opcodes.INVOKESTATIC, parts[1], parts[2], parts[3],
+                                Boolean.parseBoolean(parts[4]));
+                        break;
+                    case "init": {
+                        String owner = newType != null ? newType : parts[1];
+                        super.visitMethodInsn(Opcodes.INVOKESPECIAL, owner, "<init>", parts[2], false);
+                        break;
+                    }
                     default:
                         break;
                 }
             }
+        }
+
+        private void flushObjNewBuf() {
+            if (objNewBuf.isEmpty()) {
+                return;
+            }
+            replayBuf(objNewBuf, null);
+            objNewBuf.clear();
+        }
+
+        /** 缓冲是否为 [new|X, dup, (arg|...)*] 且尚未遇到 init。 */
+        private boolean bufHasInit() {
+            for (String e : objNewBuf) {
+                if (e.startsWith("init|")) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        /** 缓冲尾部是否处于供应商链延迟区（store 之后等待 aload..cast 揭示真实类型）。 */
+        private boolean isDeferring() {
+            String last = objNewBuf.peekLast();
+            return last != null && (last.startsWith("store|") || last.startsWith("dal|")
+                    || last.startsWith("dmi|"));
+        }
+
+        /** 在缓冲中查找槽位 L 的供应商链（返回 new 所有者与 init desc，并改写缓冲内条目为 T）。 */
+        private String[] rewriteChainInBuf(int var, String t) {
+            String[] items = objNewBuf.toArray(new String[0]);
+            int storeIdx = -1;
+            for (int k = items.length - 1; k >= 0; k--) {
+                if (items[k].startsWith("store|")) {
+                    String[] sp = items[k].split("\\|", -1);
+                    if (sp.length == 3 && Integer.parseInt(sp[2]) == var) {
+                        storeIdx = k;
+                        break;
+                    }
+                }
+                if (!(items[k].startsWith("dal|") || items[k].startsWith("dmi|"))) {
+                    break;
+                }
+            }
+            if (storeIdx < 0) {
+                return null;
+            }
+            int newIdx = -1;
+            for (int k = storeIdx - 1; k >= 0; k--) {
+                if (items[k].startsWith("new|")) {
+                    newIdx = k;
+                    break;
+                }
+            }
+            if (newIdx < 0) {
+                return null;
+            }
+            String x = items[newIdx].substring(4);
+            String initDesc = null;
+            objNewBuf.clear();
+            int i2 = 0;
+            for (String e : items) {
+                String ne = e;
+                if (i2 == newIdx) {
+                    ne = "new|" + t;
+                } else if (e.startsWith("init|")) {
+                    String[] ip = e.split("\\|", -1);
+                    if (ip.length == 3 && ip[1].equals(x)) {
+                        ne = "init|" + t + "|" + ip[2];
+                        initDesc = ip[2];
+                    }
+                }
+                objNewBuf.add(ne);
+                i2++;
+            }
+            return initDesc != null ? new String[]{x, initDesc} : null;
+        }
+
+        private static boolean isArgInsn(int opcode) {
+            return opcode == Opcodes.ACONST_NULL
+                    || (opcode >= Opcodes.ICONST_M1 && opcode <= Opcodes.DCONST_1);
+        }
+
+        private static boolean isArgVarInsn(int opcode) {
+            return opcode == Opcodes.ALOAD || opcode == Opcodes.ILOAD
+                    || opcode == Opcodes.FLOAD || opcode == Opcodes.DLOAD
+                    || opcode == Opcodes.LLOAD;
         }
 
         @Override
@@ -374,34 +483,103 @@ public final class NativeFix {
                 System.err.println("[DBG-TI] op=" + opcode + " type=" + type + " bufsize=" + objNewBuf.size());
             }
             if (opcode == Opcodes.NEW) {
+                if (!objNewBuf.isEmpty()) {
+                    flushObjNewBuf();
+                }
                 if (Boolean.getBoolean("andwind.dbgrt")) {
                     System.err.println("[DBG-ON] buffered NEW " + type);
                 }
                 objNewBuf.add("new|" + type);
                 tr.push("uninit:" + type);
+                lastLoadVar = -1;
                 return;
             }
             if (Boolean.getBoolean("andwind.dbgrt") && opcode == Opcodes.CHECKCAST) {
                 System.err.println("[DBG-ON] cc=" + type + " bufsize=" + objNewBuf.size()
                         + " items=" + objNewBuf);
             }
+            if (opcode == Opcodes.CHECKCAST && isDeferring() && lastLoadVar >= 0) {
+                String[] rw = rewriteChainInBuf(lastLoadVar, type);
+                if (rw != null) {
+                    if (System.getenv("ANDWIND_DBG") != null) {
+                        System.err.println("[DBG-DEFER] var=" + lastLoadVar + " -> " + type);
+                    }
+                    synchronized (sSynthCtors) {
+                        sSynthCtors.add(new String[]{type, rw[1]});
+                    }
+                    flushObjNewBuf();
+                }
+            }
             if (opcode == Opcodes.CHECKCAST && !type.equals("java/lang/Object")
-                    && objNewBuf.size() >= 3) {
+                    && objNewBuf.size() >= 2 && !bufHasInit()) {
                 String[] items = objNewBuf.toArray(new String[0]);
-                if (items[0].startsWith("new|") && items[1].equals("dup")
-                        && items[2].startsWith("init")) {
-                    String x = items[0].substring(4);
-                    // 仅当 checkcast 目标是 new 类的子类（type <: X，或 Object 原案）时才改写为 new type
-                    boolean canRewrite = x.equals("java/lang/Object") || isAncestorInJar(x, type);
-                    if (canRewrite) {
-                        objNewBuf.clear();
+                if (items[0].startsWith("new|") && items[1].equals("dup") && !bufHasInit()
+                        && objNewBuf.size() <= 10) {
+                    boolean shapeOk = true;
+                    for (int k = 2; k < items.length; k++) {
+                        String p = items[k];
+                        if (!(p.startsWith("argI|") || p.startsWith("argV|") || p.startsWith("argT|")
+                                || p.startsWith("store|"))) {
+                            shapeOk = false;
+                            break;
+                        }
+                    }
+                    if (shapeOk) {
+                        // 构造参数中的 checkcast（如 (Job) null）：作为参数缓冲
+                        objNewBuf.add("argT|" + type);
                         tr.pop();
-                        super.visitTypeInsn(Opcodes.NEW, type);
-                        super.visitInsn(Opcodes.DUP);
-                        super.visitMethodInsn(Opcodes.INVOKESPECIAL, type, "<init>", "()V", false);
+                        tr.push(type);
+                        return;
+                    }
+                }
+            }
+            if (opcode == Opcodes.CHECKCAST && !type.equals("java/lang/Object")
+                    && objNewBuf.size() >= 3 && bufHasInit()) {
+                String[] items = objNewBuf.toArray(new String[0]);
+                // 形状校验：[new|X, dup, (arg|invoke|store|...)*, init|X|desc（任意中间位置）]
+                if (items[0].startsWith("new|") && items[1].equals("dup")) {
+                    String x = items[0].substring(4);
+                    String initDesc = null;
+                    boolean shapeOk = true;
+                    for (int k = 2; k < items.length; k++) {
+                        String p = items[k];
+                        if (p.startsWith("init|")) {
+                            String[] ipx = p.split("\\|", -1);
+                            if (ipx.length != 3 || !ipx[1].equals(x) || initDesc != null) {
+                                shapeOk = false;
+                                break;
+                            }
+                            initDesc = ipx[2];
+                        } else if (!(p.startsWith("argI|") || p.startsWith("argV|")
+                                || p.startsWith("argT|") || p.startsWith("store|")
+                                || p.startsWith("reload|") || p.startsWith("invoke|"))) {
+                            shapeOk = false;
+                            break;
+                        }
+                    }
+                    shapeOk = shapeOk && initDesc != null;
+                    // 仅当 checkcast 目标是 new 类的子类（type <: X，或 Object 原案）时才改写为 new type；
+                    // 否则作为后置 cast 继续缓冲（等 ARETURN/PUTFIELD 用上下文类型改写）
+                    boolean canRewrite = shapeOk
+                            && (x.equals("java/lang/Object") || isAncestorInJar(x, type));
+                    if (canRewrite) {
+                        if (System.getenv("ANDWIND_DBG") != null) {
+                            System.err.println("[DBG-REWRITE] " + ownerClass + " new " + x
+                                    + " -> " + type + " desc=" + initDesc);
+                        }
+                        java.util.ArrayDeque<String> snapshot = new java.util.ArrayDeque<>(objNewBuf);
+                        objNewBuf.clear();
+                        replayBuf(snapshot, type);
                         super.visitTypeInsn(Opcodes.CHECKCAST, type);
                         tr.pop();
-                        tr.push("uninit:" + type);
+                        tr.push(type);
+                        synchronized (sSynthCtors) {
+                            sSynthCtors.add(new String[]{type, initDesc});
+                        }
+                        return;
+                    }
+                    if (shapeOk && objNewBuf.size() <= 10) {
+                        objNewBuf.add("postT|" + type);
                         tr.pop();
                         tr.push(type);
                         return;
@@ -484,6 +662,91 @@ public final class NativeFix {
 
         @Override
         public void visitVarInsn(int opcode, int var) {
+            if (System.getenv("ANDWIND_DBG") != null) {
+                sVarInsnTotal++;
+                if (var >= 100) {
+                    sVarInsnWide++;
+                }
+                if (var > 63 && sVarInsnTotal < 100000 && Math.random() < 0.002) {
+                    System.err.println("[DBG-BIGVAR] op=" + opcode + " var=" + var);
+                }
+                if (var > sMaxVarSeen) {
+                    sMaxVarSeen = var;
+                }
+                if (sVarInsnTotal % 500 == 0) {
+                    System.err.println("[DBG-VARSTAT] total=" + sVarInsnTotal + " wide=" + sVarInsnWide
+                            + " maxVar=" + sMaxVarSeen);
+                }
+            }
+            if (opcode == Opcodes.ASTORE && System.getenv("ANDWIND_DBG") != null && var >= 100) {
+                System.err.println("[DBG-ANY-WIDE-STORE] var=" + var + " bufsize=" + objNewBuf.size());
+            }
+            if (opcode == Opcodes.ASTORE && objNewBuf.size() >= 2
+                    && objNewBuf.size() <= 10) {
+                String[] items = objNewBuf.toArray(new String[0]);
+                if (System.getenv("ANDWIND_DBG") != null && var >= 100) {
+                    System.err.println("[DBG-WIDE-STORE] var=" + var + " size=" + objNewBuf.size()
+                            + " i0=" + items[0] + " i1=" + (items.length > 1 ? items[1] : "?"));
+                }
+                if (items[0].startsWith("new|") && items[1].equals("dup")) {
+                    objNewBuf.add("store|" + opcode + "|" + var);
+                    if (System.getenv("ANDWIND_DBG") != null) {
+                        System.err.println("[DBG-STORE] var=" + var + " bufsize=" + objNewBuf.size());
+                    }
+                    tr.pop();
+                    lastLoadVar = -1;
+                    return;
+                }
+            }
+            if (opcode == Opcodes.ALOAD && isDeferring() && objNewBuf.size() <= 14) {
+                objNewBuf.add("dal|" + var);
+                tr.push(var < tr.locals.size() ? tr.locals.get(var) : "obj");
+                lastLoadVar = var;
+                return;
+            }
+            if (isArgVarInsn(opcode) && objNewBuf.size() >= 2 && !bufHasInit()
+                    && objNewBuf.size() <= 10) {
+                String[] items = objNewBuf.toArray(new String[0]);
+                if (items[0].startsWith("new|") && items[1].equals("dup")) {
+                    objNewBuf.add("argV|" + opcode + "|" + var);
+                    if (opcode == Opcodes.ALOAD) {
+                        tr.push(var < tr.locals.size() ? tr.locals.get(var) : "obj");
+                    } else if (opcode == Opcodes.LLOAD || opcode == Opcodes.DLOAD) {
+                        tr.push("int");
+                        tr.push("int");
+                    } else {
+                        tr.push("int");
+                    }
+                    return;
+                }
+            }
+            if (opcode == Opcodes.ALOAD && objNewBuf.size() >= 3 && objNewBuf.size() <= 12) {
+                // store 之后同槽位 reload（供应商对象先存再取）：保持缓冲
+                String lastE = objNewBuf.peekLast();
+                if (System.getenv("ANDWIND_DBG") != null && lastE != null && lastE.startsWith("store|")) {
+                    String[] sp2 = lastE.split("\\|", -1);
+                    System.err.println("[DBG-ALOAD-CHK] var=" + var + " storeVar="
+                            + (sp2.length == 3 ? sp2[2] : "?") + " bufsize=" + objNewBuf.size());
+                }
+                if (lastE != null && lastE.startsWith("store|")) {
+                    String[] sp = lastE.split("\\|", -1);
+                    if (sp.length == 3 && Integer.parseInt(sp[2]) == var) {
+                        objNewBuf.add("reload|" + var);
+                        if (System.getenv("ANDWIND_DBG") != null) {
+                            System.err.println("[DBG-RELOAD] var=" + var + " bufsize=" + objNewBuf.size());
+                        }
+                        String initOwner = null;
+                        for (String e : objNewBuf) {
+                            if (e.startsWith("init|")) {
+                                String[] ipx = e.split("\\|", -1);
+                                initOwner = ipx.length > 1 ? ipx[1] : null;
+                            }
+                        }
+                        tr.push(initOwner != null ? initOwner : "obj");
+                        return;
+                    }
+                }
+            }
             if (!objNewBuf.isEmpty()) {
                 flushObjNewBuf();
             }
@@ -517,7 +780,9 @@ public final class NativeFix {
                 boolean pat2 = items.length == 2 && items[0].startsWith("new|")
                         && items[1].equals("dup");
                 boolean pat3 = items.length == 3 && items[0].startsWith("new|")
-                        && items[1].equals("dup") && items[2].startsWith("init");
+                        && items[1].equals("dup")
+                        && items[2].startsWith("init|")
+                        && items[2].endsWith("|()V");
                 if (pat2 || pat3) {
                     // 字段类型必须是 new 类的子类（或 Object 根），否则不接管
                     String x0 = items[0].substring(4);
@@ -625,17 +890,65 @@ public final class NativeFix {
         @Override
         public void visitMethodInsn(int opcode, String owner, String name,
                                     String descriptor, boolean isInterface) {
-            if (opcode == Opcodes.INVOKESPECIAL && name.equals("<init>")
-                    && descriptor.equals("()V") && !objNewBuf.isEmpty()) {
-                String[] items = objNewBuf.toArray(new String[0]);
-                if (items.length == 2 && items[0].equals("new|" + owner)
-                        && items[1].equals("dup")) {
-                    // new X; dup; X.<init>()V 整体缓冲，等后续 checkcast（翻译器 new/类名损坏修复）
-                    if (Boolean.getBoolean("andwind.dbgrt")) {
-                        System.err.println("[DBG-ON] buffered init " + owner);
+            if (opcode == Opcodes.INVOKESTATIC && isDeferring()
+                    && objNewBuf.size() >= 3 && objNewBuf.size() <= 14) {
+                objNewBuf.add("dmi|" + owner + "|" + name + "|" + descriptor + "|" + isInterface);
+                int argc0 = countArgSlots(descriptor);
+                for (int i = 0; i < argc0; i++) {
+                    tr.pop();
+                }
+                char rc0 = descriptor.charAt(descriptor.lastIndexOf(')') + 1);
+                if (rc0 != 'V') {
+                    tr.push(rc0 == 'L' || rc0 == '[' ? "obj" : "int");
+                    if (rc0 == 'J' || rc0 == 'D') {
+                        tr.push("int");
                     }
-                    objNewBuf.add("init|" + owner);
-                    return;
+                }
+                return;
+            }
+            if (opcode == Opcodes.INVOKESTATIC && "dagger/internal/Preconditions".equals(owner)
+                    && name.startsWith("checkNotNull") && bufHasInit()
+                    && objNewBuf.size() >= 3 && objNewBuf.size() <= 12) {
+                // 供应商透传调用（checkNotNull）：保持缓冲
+                objNewBuf.add("invoke|" + owner + "|" + name + "|" + descriptor);
+                int argc0 = countArgSlots(descriptor);
+                for (int i = 0; i < argc0; i++) {
+                    tr.pop();
+                }
+                char rc0 = descriptor.charAt(descriptor.lastIndexOf(')') + 1);
+                if (rc0 != 'V') {
+                    tr.push("obj");
+                }
+                return;
+            }
+            if (opcode == Opcodes.INVOKESPECIAL && name.equals("<init>")
+                    && !objNewBuf.isEmpty()) {
+                String[] items = objNewBuf.toArray(new String[0]);
+                if (items.length >= 2 && items[0].equals("new|" + owner)
+                        && items[1].equals("dup") && !bufHasInit()) {
+                    // new X; dup; (参数)*; X.<init>(desc) 整体缓冲，等后续 checkcast（翻译器 new/类名损坏修复）
+                    boolean shapeOk = true;
+                    for (int k = 2; k < items.length; k++) {
+                        String p = items[k];
+                        if (!(p.startsWith("argI|") || p.startsWith("argV|") || p.startsWith("argT|")
+                                || p.startsWith("store|"))) {
+                            shapeOk = false;
+                            break;
+                        }
+                    }
+                    if (shapeOk) {
+                        if (Boolean.getBoolean("andwind.dbgrt")) {
+                            System.err.println("[DBG-ON] buffered init " + owner + " " + descriptor);
+                        }
+                        objNewBuf.add("init|" + owner + "|" + descriptor);
+                        int argc = countArgSlots(descriptor);
+                        for (int i = 0; i < argc; i++) {
+                            tr.pop();
+                        }
+                        tr.pop();
+                        tr.push(owner);
+                        return;
+                    }
                 }
             }
             flushObjNewBuf();
@@ -671,10 +984,54 @@ public final class NativeFix {
         @Override
         public void visitInsn(int opcode) {
             if (opcode == Opcodes.DUP && !objNewBuf.isEmpty()) {
-                objNewBuf.add("dup");
-                Object t = tr.top();
-                tr.push(t == null ? "obj" : t);
-                return;
+                String[] items = objNewBuf.toArray(new String[0]);
+                if (items[0].startsWith("new|") && objNewBuf.size() <= 10) {
+                    objNewBuf.add("dup");
+                    Object t = tr.top();
+                    tr.push(t == null ? "obj" : t);
+                    return;
+                }
+            }
+            if (isArgInsn(opcode) && objNewBuf.size() >= 2 && !bufHasInit()
+                    && objNewBuf.size() <= 10) {
+                String[] items = objNewBuf.toArray(new String[0]);
+                if (items[0].startsWith("new|") && items[1].equals("dup")) {
+                    objNewBuf.add("argI|" + opcode);
+                    tr.push(opcode == Opcodes.ACONST_NULL ? "null" : "int");
+                    if (opcode == Opcodes.LCONST_0 || opcode == Opcodes.LCONST_1
+                            || opcode == Opcodes.DCONST_0 || opcode == Opcodes.DCONST_1) {
+                        tr.push("int");
+                    }
+                    return;
+                }
+            }
+            if (opcode == Opcodes.ARETURN && bufHasInit() && objNewBuf.size() >= 3) {
+                // 缓冲中的 new/init 以方法返回类型改写（翻译器把 new 子类错写成超类）
+                String[] items = objNewBuf.toArray(new String[0]);
+                String x = items[0].startsWith("new|") ? items[0].substring(4) : null;
+                String r0 = tr.ret();
+                if (x != null && r0 != null && !r0.equals("java/lang/Object")
+                        && isAncestorInJar(x, r0)) {
+                    java.util.ArrayDeque<String> snapshot = new java.util.ArrayDeque<>(objNewBuf);
+                    objNewBuf.clear();
+                    replayBuf(snapshot, r0);
+                    tr.pop();
+                    tr.push(r0);
+                    String initDesc = null;
+                    for (String e : items) {
+                        if (e.startsWith("init|")) {
+                            String[] ipx = e.split("\\|", -1);
+                            if (ipx.length == 3) {
+                                initDesc = ipx[2];
+                            }
+                        }
+                    }
+                    if (initDesc != null) {
+                        synchronized (sSynthCtors) {
+                            sSynthCtors.add(new String[]{r0, initDesc});
+                        }
+                    }
+                }
             }
             if (!objNewBuf.isEmpty()) {
                 flushObjNewBuf();
@@ -1005,6 +1362,10 @@ public final class NativeFix {
     private static final java.util.Map<String, java.util.Set<String>> sNeededCtors =
             new java.util.HashMap<>();
 
+    private static int sVarInsnTotal = 0;
+    private static int sVarInsnWide = 0;
+    private static int sMaxVarSeen = 0;
+
     static {
         try (java.io.BufferedReader br = new java.io.BufferedReader(
                 new java.io.FileReader("work/needed_ctors.txt"))) {
@@ -1034,6 +1395,7 @@ public final class NativeFix {
         private int classAccess;
         private boolean hasInit;
         private boolean curIsInit;
+        private boolean lastWasThisLoad;
         private String[] curPatch;
         /** dash 命名方法的桥接表：<原始名, desc, access>；underscore 调用方走桥接。 */
         private final java.util.List<String[]> dashMethods = new java.util.ArrayList<>();
@@ -1096,6 +1458,13 @@ public final class NativeFix {
             java.util.Set<String> needed = sNeededCtors.get(owner);
             if (needed != null) {
                 sigs.addAll(needed);
+            }
+            synchronized (sSynthCtors) {
+                for (String[] sc : sSynthCtors) {
+                    if (sc[0].equals(owner)) {
+                        sigs.add(sc[1]);
+                    }
+                }
             }
             if (!hasInit && (self == null || self.ctors.isEmpty())) {
                 if (sci != null) {
@@ -1245,7 +1614,17 @@ public final class NativeFix {
                 }
 
                 @Override
+                public void visitVarInsn(int opcode, int var) {
+                    lastWasThisLoad = opcode == Opcodes.ALOAD && var == 0;
+                    if (Boolean.getBoolean("andwind.dbgrt")) {
+                        System.err.println("[DBG-WRAP-VA] op=" + opcode + " " + var);
+                    }
+                    super.visitVarInsn(opcode, var);
+                }
+
+                @Override
                 public void visitInsn(int opcode) {
+                    lastWasThisLoad = false;
                     if (Boolean.getBoolean("andwind.dbgrt")) {
                         System.err.println("[DBG-WRAP-IN] op=" + opcode);
                     }
@@ -1271,8 +1650,11 @@ public final class NativeFix {
                 @Override
                 public void visitMethodInsn(int opcode, String owner, String name,
                                             String descriptor, boolean isInterface) {
-                    // 构造器里调 Object.<init> 但真实超类不是 Object（dex 直挂 Object）：重定向到直接超类 ()V
-                    if (opcode == Opcodes.INVOKESPECIAL && curIsInit
+                    boolean wasThisLoad = lastWasThisLoad;
+                    lastWasThisLoad = false;
+                    // 构造器里 aload_0 后调 Object.<init> 但真实超类不是 Object（dex 直挂 Object）：重定向到直接超类 ()V
+                    // 仅限 aload_0 接收者（真 super 调用）；字段初始化等 new 对象上的 init 由 pat/checkcast 改写处理
+                    if (opcode == Opcodes.INVOKESPECIAL && curIsInit && wasThisLoad
                             && "java/lang/Object".equals(owner) && "<init>".equals(name)
                             && superName != null && !superName.equals("java/lang/Object")
                             && superHasDefaultCtor(superName)) {
@@ -1321,6 +1703,8 @@ public final class NativeFix {
 
         static {
             EXCISE.put("com/bilibili/gripper/BiliApp.attachBaseContext(Landroid/content/Context;)V", "super");
+            // 翻译损坏：返回 null 的 getResources 改走 super（框架继承链提供真实实现）
+            EXCISE.put("yob.getResources()Landroid/content/res/Resources;", "super");
         }
 
         /** 针对性指令补丁：owner.method+desc -> "KIND:from->to"（如 INSTANCEOF:cuz->idl1）。 */
@@ -1351,30 +1735,8 @@ public final class NativeFix {
             g.loadArgs();
             g.invokeConstructor(Type.getObjectType(superName == null ? "java/lang/Object" : superName),
                     new Method(name, descriptor));
-            Type ret = Type.getReturnType(descriptor);
-            if (ret.getSort() == Type.VOID) {
-                g.returnValue();
-            } else {
-                switch (ret.getSort()) {
-                    case Type.OBJECT:
-                    case Type.ARRAY:
-                        g.visitInsn(Opcodes.ACONST_NULL);
-                        break;
-                    case Type.LONG:
-                        g.push(0L);
-                        break;
-                    case Type.FLOAT:
-                        g.push(0.0f);
-                        break;
-                    case Type.DOUBLE:
-                        g.push(0.0);
-                        break;
-                    default:
-                        g.push(0);
-                        break;
-                }
-                g.returnValue();
-            }
+            // super 调用的结果即本方法结果（void 亦然）；GeneratorAdapter 发出对应 return
+            g.returnValue();
             g.visitMaxs(0, 0);
             g.visitEnd();
         }

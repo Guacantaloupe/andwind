@@ -105,6 +105,27 @@ FIELDS_DB = {}
 THROW_CLASSES = set()
 """例外：这些类保持抛异常桩（默认全部返回类型默认值，让 clinit 链走完）。"""
 
+FRAMEWORK_METHODS = {}
+"""框架方法表 {class: [name+desc]}（work/framework_methods.json），桩跳过这些方法以继承真实行为。"""
+
+
+def _framework_skip_set(cls, spec_db):
+    """沿规格超类链收集框架祖先的方法签名（这些由运行时真实实现继承提供）。"""
+    skip = set()
+    cur = (spec_db.get(cls) or {}).get("super")
+    for _ in range(64):
+        if not cur:
+            break
+        cur = cur[1:-1] if cur.startswith("L") else cur
+        ms = FRAMEWORK_METHODS.get(cur)
+        if ms:
+            skip.update(ms)
+        nxt = (spec_db.get(cur) or {}).get("super")
+        if not nxt or nxt == cur:
+            break
+        cur = nxt
+    return skip
+
 
 def _arg_types(desc):
     """从方法描述符提取参数类型列表（元素首字符即类型码，引用类型整体保留）。"""
@@ -154,6 +175,7 @@ def _resolve_super_init(super_name):
 
 def build_stub_class(cls, info):
     cp = Cp()
+    fw_skip = _framework_skip_set(cls, SPEC_DB)
     super_name = (info.get("super") or "Ljava/lang/Object;")
     if super_name.startswith("L"):
         super_name = super_name[1:-1]
@@ -257,6 +279,8 @@ def build_stub_class(cls, info):
             emit("<init>", desc, access if cvis else access | 0x0001, bytes(code),
                  max(1, 1 + sup_init_extra), max(1, ml))
             continue
+        if name + desc in fw_skip:
+            continue  # 框架祖先已有真实实现，继承即可
         if cls not in THROW_CLASSES:
             # 自类型静态工厂（of/copyOf 等）：返回桩自身的新实例而非 null（集合空值语义）
             ret = desc[desc.rindex(")") + 1:]
@@ -271,6 +295,23 @@ def build_stub_class(cls, info):
                 code += bytes([0xB0])                   # areturn
                 ml = params_count(desc)
                 emit(name, desc, access, bytes(code), 2, max(1, ml))
+                continue
+            # 集合/迭代器返回值：给空实例而非 null（空集合语义，for-each 能走通）
+            coll_default = {
+                "Ljava/util/Iterator;": ("java/util/Collections", "emptyIterator", "()Ljava/util/Iterator;"),
+                "Ljava/util/List;": ("java/util/Collections", "emptyList", "()Ljava/util/List;"),
+                "Ljava/util/Set;": ("java/util/Collections", "emptySet", "()Ljava/util/Set;"),
+                "Ljava/util/Map;": ("java/util/Collections", "emptyMap", "()Ljava/util/Map;"),
+                "Ljava/util/Collection;": ("java/util/Collections", "emptyList", "()Ljava/util/List;"),
+            }
+            if ret in coll_default:
+                o, n, d = coll_default[ret]
+                mref = cp.method_ref(o, n, d)
+                code = bytearray()
+                code += bytes([0xB8]) + u2(mref)  # invokestatic
+                code += bytes([0xB0])              # areturn
+                ml = params_count(desc) + (0 if (access & ACC_STATIC) else 1)
+                emit(name, desc, access, bytes(code), 1, max(1, ml))
                 continue
             # 其余方法：返回类型默认值（clinit 链能走完；null 语义让应用走到真实使用点）
             ret0 = ret[0]

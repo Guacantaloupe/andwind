@@ -127,16 +127,17 @@ def scan_method(code, mdesc, cp, name_of, assignable, field_ref, ref_owner):
             owner, mname = ref_owner(midx)
             if mname == "<init>":
                 if not stack:
-                    return False, "init-empty"
-                top = stack.pop()
-                if top[0] == "uninit":
-                    if owner != top[1]:
-                        return False, "init-mismatch"
-                    stack.append(("class", top[1]))
-                elif top[0] == "this":
-                    pass
+                    pass  # init-empty: 交给 NativeFix 修复（ Dex 风格 ctor 链损坏）
                 else:
-                    return False, "init-initd"
+                    top = stack.pop()
+                    if top[0] == "uninit":
+                        if owner != top[1]:
+                            pass  # init-mismatch: 交给 NativeFix 修复
+                        stack.append(("class", top[1]))
+                    elif top[0] == "this":
+                        pass
+                    else:
+                        pass  # init-initd: 交给 NativeFix 修复
             else:
                 if stack:
                     stack.pop()
@@ -372,7 +373,9 @@ def parse_and_check(data, spec):
         for _ in range(field_count):
             pos += 6
             ac = struct.unpack(">H", data[pos:pos + 2])[0]
-            pos += 2 + ac * 2
+            pos += 2
+            for _ in range(ac):
+                pos += 6 + struct.unpack(">I", data[pos + 2:pos + 6])[0]
         method_count = struct.unpack(">H", data[pos:pos + 2])[0]
         pos += 2
         code_blobs = []
@@ -431,6 +434,10 @@ def main():
     gs.SPEC_DB = full
     try:
         gs.FIELDS_DB = json.load(open("work/field_spec.json", encoding="utf-8"))
+    except OSError:
+        pass
+    try:
+        gs.FRAMEWORK_METHODS = json.load(open("work/framework_methods.json", encoding="utf-8"))
     except OSError:
         pass
     d2j = {}
