@@ -102,12 +102,8 @@ SPEC_DB = {}
 FIELDS_DB = {}
 """类字段库（name -> [{"name","desc","access","static"}]），由调用方设置；桩据此发射字段声明。"""
 
-NULL_RETURN_CLASSES = {
-    # 静态初始化链上的类：返回类型默认值而非抛异常（后续使用点另行处理）
-    "kotlinx/serialization/json/JsonKt",
-    "b8v",  # 协程调度器桩：dispatch 空转、limitedParallelism 返回 null
-    "com/appsflyer/internal/AFa1tSDK",
-}
+THROW_CLASSES = set()
+"""例外：这些类保持抛异常桩（默认全部返回类型默认值，让 clinit 链走完）。"""
 
 
 def _arg_types(desc):
@@ -261,17 +257,31 @@ def build_stub_class(cls, info):
             emit("<init>", desc, access if cvis else access | 0x0001, bytes(code),
                  max(1, 1 + sup_init_extra), max(1, ml))
             continue
-        if cls in NULL_RETURN_CLASSES:
-            # 白名单类：返回类型默认值而非抛异常（用于静态初始化链上的工厂方法）
-            ret = desc[desc.rindex(")") + 1]
-            code = bytearray() if ret == "V" else bytearray(_push_default(ret))
+        if cls not in THROW_CLASSES:
+            # 自类型静态工厂（of/copyOf 等）：返回桩自身的新实例而非 null（集合空值语义）
+            ret = desc[desc.rindex(")") + 1:]
+            if (ret == "L" + cls + ";" and (access & ACC_STATIC)
+                    and name in ("of", "copyOf", "empty", "builder", "create")
+                    and "()V" in spec_init_descs):
+                init_ref_self = cp.method_ref(cls, "<init>", "()V")
+                code = bytearray()
+                code += bytes([0xBB]) + u2(this_idx)   # new cls
+                code += bytes([0x59])                   # dup
+                code += bytes([0xB7]) + u2(init_ref_self)  # invokespecial cls.<init>()V
+                code += bytes([0xB0])                   # areturn
+                ml = params_count(desc)
+                emit(name, desc, access, bytes(code), 2, max(1, ml))
+                continue
+            # 其余方法：返回类型默认值（clinit 链能走完；null 语义让应用走到真实使用点）
+            ret0 = ret[0]
+            code = bytearray() if ret0 == "V" else bytearray(_push_default(ret0))
             ret_op = {"V": 0xB1, "J": 0xAD, "F": 0xAE, "D": 0xAF}.get(
-                ret, 0xB0 if ret in "L[" else 0xAC)
+                ret0, 0xB0 if ret0 in "L[" else 0xAC)
             code += bytes([ret_op])
             ml = params_count(desc) + (0 if (access & ACC_STATIC) else 1)
             vis = access & 0x0007
             emit(name, desc, access if vis else access | 0x0001, bytes(code),
-                 2 if ret in "JD" else 1, max(1, ml))
+                 2 if ret0 in "JD" else 1, max(1, ml))
             continue
         code = bytearray()
         code += bytes([0xBB]) + u2(ex_cls)

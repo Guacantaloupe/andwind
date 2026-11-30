@@ -15,7 +15,10 @@ public class Application extends ContextWrapper {
     }
 
     public Context getBaseContext() {
-        return mBaseContext != null ? mBaseContext : this;
+        if (mBaseContext != null) {
+            return mBaseContext;
+        }
+        return andwind.launcher.RuntimeContext.createStubContext();
     }
 
     public void onCreate() {}
@@ -25,6 +28,10 @@ public class Application extends ContextWrapper {
     public void onLowMemory() {}
 
     public void onTrimMemory(int level) {}
+
+    public static String getProcessName() {
+        return andwind.launcher.RuntimeContext.getPackageName();
+    }
 
     public void registerActivityLifecycleCallbacks(ActivityLifecycleCallbacks callback) {}
 
