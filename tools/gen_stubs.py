@@ -102,6 +102,11 @@ SPEC_DB = {}
 FIELDS_DB = {}
 """类字段库（name -> [{"name","desc","access","static"}]），由调用方设置；桩据此发射字段声明。"""
 
+NULL_RETURN_CLASSES = {
+    # 静态初始化链上的序列化工厂：返回 null 让 clinit 走完（后续使用点另行处理）
+    "kotlinx/serialization/json/JsonKt",
+}
+
 
 def _arg_types(desc):
     """从方法描述符提取参数类型列表（元素首字符即类型码，引用类型整体保留）。"""
@@ -253,6 +258,18 @@ def build_stub_class(cls, info):
             cvis = access & 0x0007
             emit("<init>", desc, access if cvis else access | 0x0001, bytes(code),
                  max(1, 1 + sup_init_extra), max(1, ml))
+            continue
+        if cls in NULL_RETURN_CLASSES:
+            # 白名单类：返回类型默认值而非抛异常（用于静态初始化链上的工厂方法）
+            ret = desc[desc.rindex(")") + 1]
+            code = bytearray() if ret == "V" else bytearray(_push_default(ret))
+            ret_op = {"V": 0xB1, "J": 0xAD, "F": 0xAE, "D": 0xAF}.get(
+                ret, 0xB0 if ret in "L[" else 0xAC)
+            code += bytes([ret_op])
+            ml = params_count(desc) + (0 if (access & ACC_STATIC) else 1)
+            vis = access & 0x0007
+            emit(name, desc, access if vis else access | 0x0001, bytes(code),
+                 2 if ret in "JD" else 1, max(1, ml))
             continue
         code = bytearray()
         code += bytes([0xBB]) + u2(ex_cls)
